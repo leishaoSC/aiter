@@ -132,6 +132,39 @@ def _grouped_weight_uint8(w: torch.Tensor) -> torch.Tensor:
     return out
 
 
+# ---- HipKittens backend (AITER_MOE_GEMM_BACKEND=hk): replaces both grouped-GEMM launches on the
+# compact EP path with the HK gfx1250 kernels (GEMM1+act+MX requant, GEMM2, P2P combine scatter).
+_HK_BACKEND_MODULE = None
+
+
+def _hk_backend_requested() -> bool:
+    return os.environ.get("AITER_MOE_GEMM_BACKEND", "").strip().lower() == "hk"
+
+
+def _hk_backend_module():
+    """Import kernels/fused_moe/a8w4_mxfp8_mxfp4/gfx1250/python/hk_moe_backend.py from the HK tree."""
+    global _HK_BACKEND_MODULE
+    if _HK_BACKEND_MODULE is None:
+        import importlib.util
+        import sys
+
+        root = os.environ.get("HK_MOE_BACKEND_DIR")
+        if not root:
+            tk = os.environ.get("THUNDERKITTENS_ROOT")
+            if not tk:
+                raise RuntimeError("AITER_MOE_GEMM_BACKEND=hk needs HK_MOE_BACKEND_DIR or THUNDERKITTENS_ROOT")
+            root = os.path.join(tk, "kernels", "fused_moe", "a8w4_mxfp8_mxfp4", "gfx1250", "python")
+        path = os.path.join(root, "hk_moe_backend.py")
+        spec = importlib.util.spec_from_file_location("hk_moe_backend", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"hk backend not found at {path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["hk_moe_backend"] = mod
+        spec.loader.exec_module(mod)
+        _HK_BACKEND_MODULE = mod
+    return _HK_BACKEND_MODULE
+
+
 def _as_bool(value, default: bool) -> bool:
     if value is None or str(value).strip() == "":
         return default
@@ -1448,6 +1481,54 @@ def _grouped_a8w4_tdm_moe(
         os.environ.get("AITER_FLYDSL_DISABLE_GEMM1_REQUANT"), False
     )
     _fuse_quant = not disable_gemm1_requant and not disable_gemm1_act
+
+    if _hk_backend_requested():
+        # HipKittens backend: GEMM1 (+act+MX requant) -> GEMM2 -> P2P scatter into the peers' combine
+        # slots, all HK kernels on the current stream; MegaMoE's combine sync + reduce follow as usual.
+        if not (enable_ep_scatter and _compact):
+            raise RuntimeError(
+                "AITER_MOE_GEMM_BACKEND=hk requires the compact EP path with the fused combine "
+                "(dispatch=COMPACT / stage2_fused=True)"
+            )
+        if post_gemm2_rms_weight is not None:
+            raise NotImplementedError("hk backend: post-GEMM2 RMSNorm is not supported")
+        from aiter.ops.flydsl.kernels.mega_moe_gfx1250.hk_arena_probe import (
+            arena_peer_bases,
+        )
+
+        _hk_backend_module().run_hk_moe(
+            a1_payload=a1_payload,
+            a1_scale=a1_scale,
+            a_row_stride_bytes=int(_a1_wire_stride),
+            a_scale_row_stride_bytes=int(_a1_wire_stride),
+            w1=w1,
+            w1_scale=w1_scale,
+            w2=w2,
+            w2_scale=w2_scale,
+            psum=psum,
+            masked_m=stage2_scatter.compact_masked_m,
+            contiguous_m=int(contiguous_m),
+            model_dim=int(model_dim),
+            inter_dim=int(inter_dim),
+            n_experts=int(E),
+            stage1_act=int(stage1_act),
+            swiglu_limit=float(sl),
+            bias1=_b1,
+            bias2=_b2,
+            arena_peer_bases=arena_peer_bases(
+                stage2_scatter.arena_handle, stage2_scatter.world_size, device
+            ),
+            combine_input_offset=int(stage2_scatter.combine_input_offset),
+            slot_stride_bytes=int(stage2_scatter.slot_stride_bytes),
+            ep_destination_stride=int(_ep_gemm2_kwargs["ep_destination_stride"]),
+            world_size=int(stage2_scatter.world_size),
+            ep_row_map=_ep_gemm2_kwargs["ep_row_map"],
+            apply_route_weight=not stage2_scatter.post_norm_combine,
+            stream=torch.cuda.current_stream(),
+        )
+        # Same contract as the FlyDSL scatter path: results already live in comb_inp.
+        return torch.empty((token_num, model_dim), dtype=dtype, device=device)
+
     w1_u8 = _grouped_weight_uint8(w1)
     w1s_i32 = w1_scale.reshape(-1).view(torch.int32)
 
