@@ -1524,6 +1524,9 @@ def _grouped_a8w4_tdm_moe(
             world_size=int(stage2_scatter.world_size),
             ep_row_map=_ep_gemm2_kwargs["ep_row_map"],
             apply_route_weight=not stage2_scatter.post_norm_combine,
+            align_m=int(getattr(stage2_scatter, "compact_align_m", 0) or 0),
+            recv_bound=int(getattr(stage2_scatter, "compact_recv_bound", 0) or 0),
+            topk=int(topk),
             stream=torch.cuda.current_stream(),
         )
         # Same contract as the FlyDSL scatter path: results already live in comb_inp.
