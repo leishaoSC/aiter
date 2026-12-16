@@ -1527,6 +1527,7 @@ def _grouped_a8w4_tdm_moe(
             align_m=int(getattr(stage2_scatter, "compact_align_m", 0) or 0),
             recv_bound=int(getattr(stage2_scatter, "compact_recv_bound", 0) or 0),
             topk=int(topk),
+            a_is_fp4=int(_a_is_fp4),
             stream=torch.cuda.current_stream(),
         )
         # Same contract as the FlyDSL scatter path: results already live in comb_inp.
