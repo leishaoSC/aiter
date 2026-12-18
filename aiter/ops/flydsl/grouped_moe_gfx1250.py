@@ -1528,6 +1528,9 @@ def _grouped_a8w4_tdm_moe(
             recv_bound=int(getattr(stage2_scatter, "compact_recv_bound", 0) or 0),
             topk=int(topk),
             a_is_fp4=int(_a_is_fp4),
+            # Under S1F the compact dispatch only stashed this step (no dispatch kernel): the HK backend runs its
+            # fused dispatch + GEMM1 and consumes the stash, as the stage-1 hook would.
+            s1f_hook=getattr(stage2_scatter, "stage1_gemm1", None),
             stream=torch.cuda.current_stream(),
         )
         # Same contract as the FlyDSL scatter path: results already live in comb_inp.
