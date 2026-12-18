@@ -39,6 +39,15 @@ from .base import (
     _pick,
 )
 
+def _hk_dispatch_requested() -> bool:
+    """HK dispatch kernel instead of ep_dispatch_tdm: HK_MOE_DISPATCH=1 and the HK GEMM backend selected."""
+    if os.environ.get("HK_MOE_DISPATCH", "0") != "1":
+        return False
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import _hk_backend_requested
+
+    return _hk_backend_requested()
+
+
 
 def _compact_gemm_align_m(
     config: "MegaMoEConfig", recv_bound: int | None = None
@@ -515,6 +524,42 @@ class _CompactDispatch(_Dispatch):
         _check_recv_token_bound(self.config, "recv_token_bound", recv_token_bound)
         self._step = self._step_for(self._recv_bound(recv_token_bound))
 
+    def _run_hk_dispatch(self, payload, scales_ptr, topk_weights, slot, token_count):
+        """Launch HK's `moe_ep_dispatch_kernel` with this stage's compact geometry
+        (HK_MOE_DISPATCH=1 together with AITER_MOE_GEMM_BACKEND=hk)."""
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import _hk_backend_module
+
+        from ..hk_arena_probe import arena_peer_bases
+
+        config, res, arena = self.config, self.res, self.res.arena
+        wts = topk_weights
+        if wts.dtype != torch.float32 or not wts.is_contiguous():
+            wts = wts.float().contiguous()
+        _hk_backend_module().run_hk_dispatch(
+            payload=payload,
+            scales_ptr=scales_ptr,
+            tok_map=self._tok_maps[slot],
+            topk_weights=wts,
+            arena_peer_bases=arena_peer_bases(
+                arena.handle, config.world_size, res.total_recv.device
+            ),
+            disp_bar=res.dispatch_barrier,
+            total_recv=res.total_recv,
+            off_disp_out=arena.offset("disp_out"),
+            off_ep_rowmap=arena.offset("ep_rowmap"),
+            off_recv_num=arena.offset("recv_num"),
+            off_tok_off=arena.offset("tok_off"),
+            payload_bytes=config.dispatch_token_nbytes,
+            scale_bytes=config.dispatch_scale_nbytes,
+            row_stride=self.compact.wire_row,
+            topk=config.topk,
+            tokens=token_count,
+            rank=config.rank,
+            world=config.world_size,
+            max_tok_slot_stride=config.max_tokens_per_rank * config.topk,
+            max_tok_per_rank=config.max_tokens_per_rank,
+        )
+
     def dispatch(
         self,
         hidden_states: torch.Tensor,
@@ -581,6 +626,10 @@ class _CompactDispatch(_Dispatch):
                 scales_ptr=scales_ptr,
                 wts_ptr=topk_weights.data_ptr(),
             )
+        elif _hk_dispatch_requested():
+            # HK's compact dispatch kernel in place of ep_dispatch_tdm (same plan,
+            # same arena words, same handshake); see HK python/hk_moe_backend.py.
+            self._run_hk_dispatch(payload, scales_ptr, topk_weights, slot, token_count)
         else:
             stream = fx.Stream(torch.cuda.current_stream())
             _run_compiled(
