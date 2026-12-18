@@ -376,6 +376,16 @@ class _Stage1Fusion:
             reasons.append(f"recv_bound {int(step.recv_bound)} > {self.max_recv()}")
         if int(step.g1_tile_m) != int(step.align_m):
             reasons.append(f"GEMM1 tile_m {step.g1_tile_m} != {step.align_m}")
+        # The HipKittens backend runs its own fused stage 1 from this seam; a step whose alignment it has no fused
+        # module for must keep the dispatch kernel (the hook would otherwise find no rows dispatched).
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import _hk_backend_requested
+
+        if _hk_backend_requested():
+            from aiter.ops.flydsl.grouped_moe_gfx1250 import _hk_backend_module
+
+            aligns = getattr(_hk_backend_module(), "s1f_aligns", lambda: set())()
+            if int(step.align_m) not in aligns:
+                reasons.append(f"HK backend has no fused stage-1 module for align_m {step.align_m} (has {sorted(aligns)})")
         return reasons
 
     def _recv_too_big(self) -> bool:
